@@ -1,6 +1,6 @@
 {
   "name": "hiapi-game-asset-studio-skill",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "One game idea → a consistent asset pack (sprites, tiles, icons, backgrounds, music, voice, trailer) through one HiAPI key, plus a playable prototype",
   "type": "module",
   "private": true,
