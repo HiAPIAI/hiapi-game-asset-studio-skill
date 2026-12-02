@@ -14,9 +14,11 @@
 // manifest are skipped, so a crash or an edit costs only the missing ones. --dry-run prints the cost and the payloads.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
-import { dataUri, download, flags, pollTask, submitTask } from './hiapi.mjs';
+import { BASE, dataUri, download, flags, pollTask, submitTask } from './hiapi.mjs';
 
-const IMG = 'gpt-image-2.5-sunburst', PRICE = { image: { '1K': .05, '2K': .08, '4K': .12 }, cutout: .002, music: .21, voicePer1k: .04, videoPerSec: { '480p': .0843, '720p': .1772 } };
+// Fallback list prices (USD), used only when the live /api/pricing table cannot be read. Checked against
+// https://api.hiapi.ai/api/pricing on 2026-12-02; run-plan.mjs prefers the live table on every run.
+const IMG = 'gpt-image-2.5-sunburst', PRICE = { image: { '1K': .025, '2K': .04, '4K': .06 }, cutout: .002, music: .21, voicePer1k: .04, videoPerSec: { '480p': .0843, '720p': .1772 } };
 const RATIOS = ['auto', '1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '21:9', '27:16', '16:27', '9:8', '8:9'];
 export function plan2tasks(plan) {
   const ids = new Set(), byId = {};
@@ -34,8 +36,53 @@ export function plan2tasks(plan) {
   return byId;
 }
 export const deps = a => [...(a.ref || []), ...(a.from ? [a.from] : [])];
-export function cost(a) {
+// The model and the pricing-relevant input fields of one asset (no references are read).
+export function pricedRequest(a) {
+  if (a.type === 'image') return { model: (a.model || IMG) + (a.ref?.length ? '/image-to-image' : '/text-to-image'), input: { resolution: a.resolution || '1K' } };
+  if (a.type === 'cutout') return { model: '851-labs/background-remover', input: {} };
+  if (a.type === 'music') return { model: 'minimax-music-2.6', input: {} };
+  if (a.type === 'voice') return { model: 'qwen-audio-3.0-tts-plus', input: { characters: Math.max(1, a.text.length) } };
+  if (a.type === 'video') return { model: 'seedance-2.0-fast', input: { resolution: a.resolution || '720p', duration: a.duration || 5 } };
+  return null;
+}
+// Read the public price table once per run; no API key is sent. Returns null when it cannot be read.
+export async function loadLivePricing(fetchImpl = fetch) {
+  try {
+    const res = await fetchImpl(BASE + '/api/pricing');
+    if (!res.ok) return null;
+    const body = await res.json(), rows = Array.isArray(body?.data) ? body.data : body?.data?.items;
+    return Array.isArray(rows) ? new Map(rows.map(r => [String(r.model_name || '').toLowerCase(), r])) : null;
+  } catch { return null; }
+}
+const policyMatches = (policy, input) => Object.entries(policy?.rule || {}).every(([field, c]) => {
+  if (!c || typeof c !== 'object') return false;
+  const v = input[field];
+  if ('match' in c && (Array.isArray(c.match) ? !c.match.includes(v) : v !== c.match)) return false;
+  if ('with' in c && (v !== undefined && v !== null && !(Array.isArray(v) && !v.length)) !== Boolean(c.with)) return false;
+  return true;
+});
+// Live estimate for one priced request; undefined when the table has no usable row (caller falls back).
+export function liveCost(live, req) {
+  const row = live?.get(req.model.toLowerCase());
+  if (!row) return undefined;
+  const matches = (row.policies || []).filter(p => policyMatches(p, req.input));
+  let unit;
+  if (matches.length) {
+    const top = Math.max(...matches.map(p => Object.keys(p.rule || {}).length));
+    unit = Math.max(...matches.filter(p => Object.keys(p.rule || {}).length === top).map(p =>
+      (p.pricing_type || 'fixed') === 'fixed' ? Number(p.usd_value) : Number(row.base_usd_value) * Number(p.times ?? p.pricing_value)));
+  } else unit = Number(row.base_usd_value);
+  if (!Number.isFinite(unit) || unit < 0) return undefined;
+  const factor = String((row.factors || [])[0] || '').toLowerCase();
+  if (!factor) return unit;
+  if (['duration', 'seconds', 'duration_seconds', 'estimated_seconds'].includes(factor)) return req.input.duration === undefined ? undefined : unit * req.input.duration;
+  if (factor === 'character_units') return req.input.characters === undefined ? undefined : unit * req.input.characters / 1000;
+  return undefined;
+}
+export function cost(a, live = null) {
   if (a.type === 'file') return 0;
+  const req = pricedRequest(a), fromLive = req && live ? liveCost(live, req) : undefined;
+  if (fromLive !== undefined) return fromLive;
   if (a.type === 'image') return PRICE.image[a.resolution || '1K'];
   if (a.type === 'cutout') return PRICE.cutout;
   if (a.type === 'music') return PRICE.music;
@@ -69,9 +116,10 @@ async function main() {
   let want = Object.keys(byId);
   if (f.only) { const need = new Set(), add = id => { if (need.has(id)) return; need.add(id); deps(byId[id]).forEach(add); }; String(f.only).split(',').forEach(add); want = want.filter(id => need.has(id)); }
   const todo = want.filter(id => !M.assets[id]);
-  const total = todo.reduce((s, id) => s + cost(byId[id]), 0);
-  console.log(`${todo.length} to make, ${want.length - todo.length} already done · estimated cost $${total.toFixed(2)} (list prices; check https://www.hiapi.ai/en/pricing)`);
-  if (f['dry-run']) { for (const id of todo) { const a = byId[id], r = a.type === 'file' ? { model: '(local file ' + a.path + ')' } : deps(a).every(d => M.assets[d]) ? request(a, plan, M.assets, out) : { model: '(after ' + deps(a).join(', ') + ')' }; console.log(`- ${id} [${a.type}] $${cost(a).toFixed(3)} → ${r.model}`); } return; }
+  const live = await loadLivePricing(), price = a => cost(a, live);
+  const total = todo.reduce((s, id) => s + price(byId[id]), 0);
+  console.log(`${todo.length} to make, ${want.length - todo.length} already done · estimated cost $${total.toFixed(2)} (${live ? 'live prices from ' + BASE + '/api/pricing' : 'fallback list prices: live pricing unreachable'}; check https://www.hiapi.ai/en/pricing)`);
+  if (f['dry-run']) { for (const id of todo) { const a = byId[id], r = a.type === 'file' ? { model: '(local file ' + a.path + ')' } : deps(a).every(d => M.assets[d]) ? request(a, plan, M.assets, out) : { model: '(after ' + deps(a).join(', ') + ')' }; console.log(`- ${id} [${a.type}] $${price(a).toFixed(3)} → ${r.model}`); } return; }
   const save = () => writeFileSync(mf, JSON.stringify(M, null, 1));
   const running = new Set(), failed = new Set(), conc = +(f.concurrency || 4);
   const ready = id => !M.assets[id] && !running.has(id) && !failed.has(id) && deps(byId[id]).every(d => M.assets[d]);
@@ -86,7 +134,7 @@ async function main() {
     const o = (d.output || []).find(x => x.url); if (!o) throw new Error(`${id}: task ${task} returned no output`);
     const ext = (o.url.split('?')[0].split('.').pop() || 'bin').slice(0, 4).toLowerCase(), name = `${id}.${ext}`;
     await download(o.url, join(out, name));
-    M.assets[id] = { file: name, type: a.type, model: req.model, task, url: o.url, expireAt: o.expireAt, cost: cost(a), seconds: Math.round((Date.now() - t0) / 1000) }; save();
+    M.assets[id] = { file: name, type: a.type, model: req.model, task, url: o.url, expireAt: o.expireAt, cost: price(a), seconds: Math.round((Date.now() - t0) / 1000) }; save();
     console.log(`✓ ${id} → ${join(out, name)} (${M.assets[id].seconds}s)`);
   }
   await new Promise(resolve => {
